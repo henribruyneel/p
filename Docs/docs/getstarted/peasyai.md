@@ -81,7 +81,7 @@ This creates **`~/.peasyai/settings.json`**. Open it and fill in the credentials
       },
       "anthropic": {
         "api_key": "your-anthropic-key",
-        "model": "claude-3-5-sonnet-20241022"
+        "model": "claude-opus-5-6"
       },
       "bedrock": {
         "region": "us-west-2",
