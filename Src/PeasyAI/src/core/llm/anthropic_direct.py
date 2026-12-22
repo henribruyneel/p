@@ -21,6 +21,29 @@ from .base import (
 
 logger = logging.getLogger(__name__)
 
+# Thinking is always on for these models and counts toward max_tokens, so a limit
+# sized for the visible answer alone can cut the answer off.
+ALWAYS_THINKING_MODELS = ("claude-opus-5-6",)
+THINKING_MAX_TOKENS = 64000
+
+
+def resolve_max_tokens(model: str, requested: int) -> int:
+    """Leave room for thinking where it is always on; keep the 8192 cap elsewhere."""
+    if model.startswith(ALWAYS_THINKING_MODELS):
+        return max(requested, THINKING_MAX_TOKENS)
+    return min(requested, 8192)
+
+
+def create_message(client, **request_kwargs):
+    """Send a request as a stream, so long outputs don't time out, and return the full message."""
+    with client.messages.stream(**request_kwargs) as stream:
+        return stream.get_final_message()
+
+
+def extract_text(response) -> str:
+    """Join the text blocks. Thinking blocks can come first, so content[0] may not be text."""
+    return "".join(block.text for block in response.content if block.type == "text")
+
 
 class AnthropicProvider(LLMProvider):
     """
@@ -29,19 +52,15 @@ class AnthropicProvider(LLMProvider):
     Configuration:
         api_key: Anthropic API key
         base_url: Optional custom base URL
-        model: Default model name (e.g., 'claude-3-5-sonnet-20241022')
+        model: Default model name (e.g., 'claude-opus-5-6')
         timeout: Request timeout in seconds (default: 600)
     """
     
     AVAILABLE_MODELS = [
-        "claude-3-5-sonnet-20241022",
-        "claude-3-5-haiku-20241022",
-        "claude-3-opus-20240229",
-        "claude-3-sonnet-20240229",
-        "claude-3-haiku-20240307",
+        "claude-opus-5-6",
     ]
     
-    DEFAULT_MODEL = "claude-3-5-sonnet-20241022"
+    DEFAULT_MODEL = "claude-opus-5-6"
     
     def __init__(self, config: Dict[str, Any]):
         super().__init__(config)
@@ -62,11 +81,10 @@ class AnthropicProvider(LLMProvider):
         if self._client is None:
             try:
                 import anthropic
-                import httpx
                 
                 client_kwargs = {
                     "api_key": self._api_key,
-                    "timeout": httpx.Timeout(self._timeout, connect=60.0),
+                    "timeout": anthropic.Timeout(self._timeout, connect=60.0),
                 }
                 
                 if self._base_url:
@@ -100,8 +118,7 @@ class AnthropicProvider(LLMProvider):
                 "content": msg.get_full_content()
             })
         
-        # Cap max tokens to avoid streaming requirement
-        max_tokens = min(cfg.max_tokens, 8192)
+        max_tokens = resolve_max_tokens(model, cfg.max_tokens)
         
         logger.info(f"Anthropic request: model={model}, messages={len(formatted_messages)}")
         start_time = time.time()
@@ -117,13 +134,15 @@ class AnthropicProvider(LLMProvider):
             if system_prompt:
                 request_kwargs["system"] = system_prompt
             
-            response = client.messages.create(**request_kwargs)
+            response = create_message(client, **request_kwargs)
             
             latency_ms = self._measure_latency(start_time)
             logger.info(f"Anthropic response: latency={latency_ms}ms")
             
-            # Extract content
-            content = response.content[0].text if response.content else ""
+            if response.stop_reason == "refusal":
+                raise ProviderError(self.name, "The model declined this request (stop_reason: refusal)")
+            
+            content = extract_text(response)
             
             # Extract usage
             usage = TokenUsage(
@@ -142,6 +161,8 @@ class AnthropicProvider(LLMProvider):
                 raw_response=response,
             )
             
+        except ProviderError:
+            raise
         except Exception as e:
             latency_ms = self._measure_latency(start_time)
             error_str = str(e).lower()

@@ -6,6 +6,7 @@ from pathlib import Path
 from utils import file_utils, global_state
 import os
 import utils.constants as constants
+from core.llm.anthropic_direct import create_message, extract_text, resolve_max_tokens
 
 
 DEFAULT_TOOL = {
@@ -108,7 +109,6 @@ class PromptingPipeline:
     def _create_anthropic_client(self):
         """Create and return an Anthropic client"""
         import anthropic
-        import httpx
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         base_url = os.environ.get("ANTHROPIC_BASE_URL")
         
@@ -162,7 +162,7 @@ class PromptingPipeline:
 
     def _get_single_response_anthropic(self, client, model, inference_config):
         """Get response from Anthropic API or Snowflake Cortex"""
-        import httpx
+        import anthropic
         
         # Check if using Snowflake Cortex (OpenAI-compatible endpoint)
         openai_base_url = os.environ.get("OPENAI_BASE_URL")
@@ -173,25 +173,28 @@ class PromptingPipeline:
         messages, system_text = self._convert_conversation_to_anthropic_format()
         
         # Map model names for Anthropic API
-        anthropic_model = os.environ.get("ANTHROPIC_MODEL_NAME", "claude-3-5-sonnet")
+        anthropic_model = os.environ.get("ANTHROPIC_MODEL_NAME", "claude-opus-5-6")
         
-        # Cap max_tokens to avoid streaming requirement
-        max_tokens = min(inference_config.get("maxTokens", 4096), 8192)
+        max_tokens = resolve_max_tokens(anthropic_model, inference_config.get("maxTokens", 4096))
         
         try:
-            response = client.messages.create(
+            response = create_message(
+                client,
                 model=anthropic_model,
                 max_tokens=max_tokens,
                 system=system_text,
                 messages=messages,
-                timeout=httpx.Timeout(600.0, connect=60.0)
+                timeout=anthropic.Timeout(600.0, connect=60.0)
             )
+            
+            if response.stop_reason == "refusal":
+                raise RuntimeError("The model declined this request (stop_reason: refusal)")
             
             return {
                 "output": {
                     "message": {
                         "role": "assistant",
-                        "content": [{"text": response.content[0].text}]
+                        "content": [{"text": extract_text(response)}]
                     }
                 },
                 "stopReason": response.stop_reason,
